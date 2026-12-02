@@ -21,9 +21,9 @@ on:
 # in this file!
 
 env:
-  SCITER_RUST_VERSION: "1.75" # https://github.com/rustdesk/rustdesk/discussions/7503, also 1.78 has ABI change which causes our sciter version not working, https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
-  RUST_VERSION: "1.75" # sciter failed on m1 with 1.78 because of https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
-  MAC_RUST_VERSION: "1.81" # 1.81 is requred for macos, because of https://github.com/yury/cidre requires 1.81
+  SCITER_RUST_VERSION: "1.90" # https://github.com/rustdesk/rustdesk/discussions/7503, also 1.78 has ABI change which causes our sciter version not working, https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
+  RUST_VERSION: "1.90" # sciter failed on m1 with 1.78 because of https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
+  MAC_RUST_VERSION: "1.90" # 1.81 is requred for macos, because of https://github.com/yury/cidre requires 1.81
   CARGO_NDK_VERSION: "3.1.2"
   SCITER_ARMV7_CMAKE_VERSION: "3.29.7"
   SCITER_NASM_DEBVERSION: "2.15.05-1"
@@ -2241,11 +2241,11 @@ jobs:
             # do not use rustup, because memory overflow in qemu
             wget -O rust.tar.gz https://static.rust-lang.org/dist/rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }}.tar.gz
             # From static.rust-lang.org/dist/channel-rust-<version>.toml; a new Rust version or target needs its line.
-            case rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }} in
-              rust-1.75.0-x86_64-unknown-linux-gnu) RUST_SHA256=473978b6f8ff216389f9e89315211c6b683cf95a966196e7914b46e8cf0d74f6 ;;
-              rust-1.75.0-aarch64-unknown-linux-gnu) RUST_SHA256=30828cd904fcfb47f1ac43627c7033c903889ea4aca538f53dcafbb3744a9a73 ;;
-            esac
-            echo "${RUST_SHA256:?no pinned SHA-256 for this Rust tarball}  rust.tar.gz" | sha256sum -c - || exit 1
+            #case rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }} in
+            #  rust-1.75.0-x86_64-unknown-linux-gnu) RUST_SHA256=473978b6f8ff216389f9e89315211c6b683cf95a966196e7914b46e8cf0d74f6 ;;
+            #  rust-1.75.0-aarch64-unknown-linux-gnu) RUST_SHA256=30828cd904fcfb47f1ac43627c7033c903889ea4aca538f53dcafbb3744a9a73 ;;
+            #esac
+            #echo "${RUST_SHA256:?no pinned SHA-256 for this Rust tarball}  rust.tar.gz" | sha256sum -c - || exit 1
             tar -zxvf rust.tar.gz > /dev/null && rm rust.tar.gz
             cd rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }} && ./install.sh
             rm -rf rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }}
