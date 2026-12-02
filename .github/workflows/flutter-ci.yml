@@ -23,6 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@1.90
       - name: Restore old Cargo.lock and minimally update it
         run: |
