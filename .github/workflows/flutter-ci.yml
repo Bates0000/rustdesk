@@ -16,30 +16,7 @@ on:
       - "appimage/**"
       - "flatpak/**"
 jobs:
-  # ---- 临时 job：拿到锁文件后整段删掉 ----
-  gen-lock:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@1.90
-      - name: Restore old Cargo.lock and minimally update it
-        run: |
-          DEL=$(git log --format=%H --diff-filter=D -1 -- Cargo.lock)
-          if [ -z "$DEL" ]; then echo "no commit deleting Cargo.lock found"; exit 1; fi
-          echo "Cargo.lock was deleted in $DEL, restoring from its parent"
-          git show "${DEL}~1:Cargo.lock" > Cargo.lock
-          cargo fetch --locked || cargo fetch
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Cargo-lock
-          path: Cargo.lock
-
-  # ---- 临时跳过原来的构建：拿到锁文件后把这行 if 删掉 ----
   run-ci:
-    if: ${{ false }}
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
