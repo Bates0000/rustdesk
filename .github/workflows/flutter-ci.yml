@@ -226,4 +226,4 @@ jobs:
     if: needs.bootstrap.outputs.changed != 'true'
     uses: ./.github/workflows/flutter-build.yml
     with:
-      upload-artifact: false
+      upload-artifact: true
