@@ -656,7 +656,7 @@ dependencies = [
  "backtrace",
  "bytes",
  "filetime",
- "hbb_common 0.1.0",
+ "hbb_common",
  "lazy_static",
  "libc",
  "log",
@@ -720,7 +720,7 @@ dependencies = [
  "bitflags 1.3.2",
  "cexpr",
  "clang-sys",
- "clap 2.34.0",
+ "clap",
  "env_logger 0.9.3",
  "lazy_static",
  "lazycell",
@@ -1245,33 +1245,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clap"
-version = "4.5.53"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9e340e012a1bf4935f5282ed1436d1489548e8f72308207ea5df0e23d2d03f8"
-dependencies = [
- "clap_builder",
-]
-
-[[package]]
-name = "clap_builder"
-version = "4.5.53"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d76b5d13eaa18c901fd2f7fca939fefe3a0727a953561fefdf3b2922b8569d00"
-dependencies = [
- "anstream",
- "anstyle",
- "clap_lex",
- "strsim 0.11.1",
-]
-
-[[package]]
-name = "clap_lex"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1d728cc89cf3aee9ff92b05e62b19ee65a02b5702cff7d5a377e32c6ae29d8d"
-
-[[package]]
 name = "clipboard"
 version = "0.1.0"
 dependencies = [
@@ -1282,7 +1255,7 @@ dependencies = [
  "dirs 5.0.1",
  "fsevent",
  "fuser",
- "hbb_common 0.1.0",
+ "hbb_common",
  "lazy_static",
  "libc",
  "objc2 0.5.2",
@@ -2428,7 +2401,7 @@ name = "dylib_virtual_display"
 version = "0.1.0"
 dependencies = [
  "cc",
- "hbb_common 0.1.0",
+ "hbb_common",
  "lazy_static",
  "serde 1.0.228",
  "serde_derive",
@@ -2491,7 +2464,7 @@ version = "0.0.14"
 dependencies = [
  "base",
  "core-graphics 0.22.3",
- "hbb_common 0.1.0",
+ "hbb_common",
  "libxdo-sys",
  "log",
  "objc",
@@ -3674,66 +3647,6 @@ checksum = "5971ac85611da7067dbfcabef3c70ebb5606018acd9e2a3903a0da507521e0d5"
 [[package]]
 name = "hbb_common"
 version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-recursion",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "clap 4.5.53",
- "confy",
- "default_net",
- "directories-next",
- "dirs-next",
- "dlopen",
- "env_logger 0.11.6",
- "flexi_logger",
- "futures",
- "futures-util",
- "httparse",
- "lazy_static",
- "libc",
- "libloading 0.8.4",
- "log",
- "mac_address",
- "machine-uid",
- "percent-encoding",
- "protobuf",
- "protobuf-codegen",
- "rand 0.8.5",
- "regex",
- "rustls-native-certs",
- "rustls-pki-types",
- "rustls-platform-verifier",
- "serde 1.0.228",
- "serde_derive",
- "serde_json 1.0.118",
- "sha2",
- "socket2 0.3.19",
- "sodiumoxide",
- "sysinfo",
- "thiserror 1.0.61",
- "tokio",
- "tokio-native-tls",
- "tokio-rustls",
- "tokio-socks",
- "tokio-tungstenite",
- "tokio-util",
- "toml 0.7.8",
- "tungstenite",
- "url",
- "users",
- "uuid",
- "webpki-roots 1.0.12",
- "webrtc",
- "whoami",
- "x11 2.21.0",
- "zstd",
-]
-
-[[package]]
-name = "hbb_common"
-version = "0.1.0"
 source = "git+https://github.com/Bates0000/hbb_common#80a25cc26d09e9842fb34daff966a4f12419a4e0"
 dependencies = [
  "anyhow",
@@ -4566,7 +4479,7 @@ dependencies = [
 name = "libxdo-sys"
 version = "0.11.0"
 dependencies = [
- "hbb_common 0.1.0",
+ "hbb_common",
 ]
 
 [[package]]
@@ -6907,7 +6820,7 @@ checksum = "2b15c43186be67a4fd63bee50d0303afffcef381492ebe2c5d87f324e1b8815c"
 name = "remote_printer"
 version = "0.1.0"
 dependencies = [
- "hbb_common 0.1.0",
+ "hbb_common",
  "winapi 0.3.9",
  "windows-strings 0.3.1",
 ]
@@ -7145,7 +7058,7 @@ dependencies = [
  "foreign-types 0.3.2",
  "fruitbasket",
  "gtk",
- "hbb_common 0.1.0 (git+https://github.com/Bates0000/hbb_common)",
+ "hbb_common",
  "hex",
  "hound",
  "image 0.24.9",
@@ -7451,7 +7364,7 @@ dependencies = [
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
- "hbb_common 0.1.0",
+ "hbb_common",
  "hwcodec",
  "jni",
  "lazy_static",
@@ -8014,12 +7927,6 @@ name = "strsim"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73473c0e59e6d5812c5dfe2a064a6444949f089e20eec9a2e5506596494e4623"
-
-[[package]]
-name = "strsim"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "strum"
@@ -9252,7 +9159,7 @@ checksum = "49874b5167b65d7193b8aba1567f5c7d93d001cafc34600cee003eda787e483f"
 name = "virtual_display"
 version = "0.1.0"
 dependencies = [
- "hbb_common 0.1.0",
+ "hbb_common",
  "lazy_static",
 ]
 
