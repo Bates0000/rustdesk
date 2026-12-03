@@ -1,4 +1,5 @@
 name: Full Flutter CI
+
 on:
   workflow_dispatch:
   pull_request:
@@ -15,8 +16,178 @@ on:
       - "res/**"
       - "appimage/**"
       - "flatpak/**"
+
 jobs:
+  # ================================================================
+  # bootstrap：每次运行先跑，幂等（修好之后再跑就是空跑，几秒钟）
+  #   1. 所有 `hbb_common = { path = "../hbb_common" }` 改成指向 fork 的 git 地址
+  #      —— 消除“两份 hbb_common”导致的 E0308 mismatched types
+  #   2. 用构建同一版本的 Rust 把 Cargo.lock 同步成和 Cargo.toml 一致
+  #   3. 裁掉 flutter-build.yml 里不要的目标（只留 windows x86_64 / linux x86_64 / linux aarch64）
+  #   4. 有改动就自动提交，并重新触发一次 workflow；本次不构建
+  # ================================================================
+  bootstrap:
+    runs-on: ubuntu-22.04        # 和 linux 构建 job 用的 runner 标签一致；不对就改这里
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      changed: ${{ steps.commit.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Find the Rust version the build uses
+        id: rv
+        run: |
+          RV=$(grep -E '^\s*RUST_VERSION:' .github/workflows/flutter-build.yml | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=${RV:-stable}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@master
+        continue-on-error: true
+        with:
+          toolchain: ${{ steps.rv.outputs.version }}
+
+      - name: Point every hbb_common path dependency at the fork
+        run: |
+          set -e
+          files=$(grep -rlE 'hbb_common[[:space:]]*=[[:space:]]*\{.*path[[:space:]]*=' --include=Cargo.toml . || true)
+          if [ -z "$files" ]; then echo "nothing to change"; exit 0; fi
+          for f in $files; do
+            sed -i -E '/^[[:space:]]*hbb_common[[:space:]]*=[[:space:]]*\{/ s#path[[:space:]]*=[[:space:]]*"[./]*hbb_common"#git = "https://github.com/Bates0000/hbb_common"#' "$f"
+            echo "patched: $f"
+            grep -nE '^[[:space:]]*hbb_common[[:space:]]*=' "$f"
+          done
+
+      - name: Sync Cargo.lock with the manifests
+        continue-on-error: true
+        run: |
+          if cargo fetch --locked; then
+            echo "Cargo.lock already in sync"
+          else
+            echo "Cargo.lock out of date, updating minimally"
+            cargo fetch
+          fi
+
+      - name: Trim unwanted build targets
+        run: |
+          python3 - <<'PY'
+          import re
+
+          p = ".github/workflows/flutter-build.yml"
+          src = open(p, encoding="utf-8").read()
+          lines = src.split("\n")
+          log = []
+
+          def scan_jobs(lines):
+              jobs, in_jobs = [], False
+              for i, l in enumerate(lines):
+                  if l.startswith("jobs:"):
+                      in_jobs = True
+                      continue
+                  if in_jobs and l and not l.startswith(" "):
+                      in_jobs = False
+                  if in_jobs:
+                      m = re.match(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$", l)
+                      if m:
+                          jobs.append((m.group(1), i))
+              return jobs
+
+          def block(jobs, jid):
+              for k, (name, start) in enumerate(jobs):
+                  if name == jid:
+                      end = jobs[k + 1][1] if k + 1 < len(jobs) else len(lines)
+                      return start, end
+              return None
+
+          # 1) 只保留需要的矩阵条目
+          KEEP = {
+              "build-rustdesk-linux": {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"},
+              "build-for-windows": {"x86_64-pc-windows-msvc"},
+          }
+          for jid, keep in KEEP.items():
+              jobs = scan_jobs(lines)
+              b = block(jobs, jid)
+              if not b:
+                  log.append(f"WARN: job {jid} not found")
+                  continue
+              start, end = b
+              kept, dropped = [], []
+              for i in range(start, end):
+                  l = lines[i]
+                  m = re.match(r"^\s*-\s*\{.*?\btarget:\s*([\w-]+)", l)
+                  if m and m.group(1) not in keep:
+                      dropped.append(l.strip())
+                      continue
+                  kept.append(i)
+              if dropped:
+                  lines = lines[:start] + [lines[i] for i in kept] + lines[end:]
+                  log.append(f"{jid}: dropped {dropped}")
+          jobs = scan_jobs(lines)
+          log.append("jobs found: " + ", ".join(j for j, _ in jobs))
+
+          # 2) 整个禁用不需要的 job
+          DISABLE = [
+              "build-rustdesk-android", "build-for-macos", "build-for-macos-sciter",
+              "build-rustdesk-ios", "build-rustdesk-web", "build-for-windows-sciter",
+          ]
+          OFF = "    if: ${{ '{{' }} false }}  # trimmed: not needed in this fork"
+          for jid in DISABLE:
+              jobs = scan_jobs(lines)
+              b = block(jobs, jid)
+              if not b:
+                  log.append(f"WARN: job {jid} not found")
+                  continue
+              start, end = b
+              idx = next((i for i in range(start + 1, end) if re.match(r"^    if:", lines[i])), None)
+              if idx is None:
+                  lines.insert(start + 1, OFF)
+                  log.append(f"{jid}: disabled")
+              else:
+                  lines[idx] = OFF
+                  log.append(f"{jid}: existing if replaced")
+
+          out = "\n".join(lines)
+          if out != src:
+              open(p, "w", encoding="utf-8", newline="\n").write(out)
+              log.append("flutter-build.yml updated")
+          else:
+              log.append("flutter-build.yml already trimmed")
+          print("\n".join(log))
+          PY
+
+      - name: Commit and push (only if something changed)
+        id: commit
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- Cargo.lock ':(glob)**/Cargo.toml' .github/workflows/flutter-build.yml
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --cached --stat
+          git commit -m "ci: use the forked hbb_common everywhere, sync Cargo.lock, trim build targets"
+          git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Start a fresh run so the build sees the new commit
+        if: steps.commit.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          curl -sS -X POST \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/flutter-ci.yml/dispatches" \
+            -d '{"ref":"${{ github.ref_name }}"}'
+          echo "triggered a new run on ${{ github.ref_name }}"
+
   run-ci:
+    needs: bootstrap
+    if: needs.bootstrap.outputs.changed != 'true'
     uses: ./.github/workflows/flutter-build.yml
     with:
       upload-artifact: false
