@@ -19,22 +19,26 @@ on:
 
 jobs:
   # ================================================================
-  # bootstrap：每次运行先跑，幂等（修好之后再跑就是空跑，几秒钟）
+  # bootstrap：每次运行都先跑，幂等（都修好之后再跑就是空跑，几十秒）
   #   1. 所有 `hbb_common = { path = "../hbb_common" }` 改成指向 fork 的 git 地址
   #      —— 消除“两份 hbb_common”导致的 E0308 mismatched types
   #   2. 用构建同一版本的 Rust 把 Cargo.lock 同步成和 Cargo.toml 一致
-  #   3. 裁掉 flutter-build.yml 里不要的目标（只留 windows x86_64 / linux x86_64 / linux aarch64）
-  #      —— 改 workflow 文件 GitHub 不允许默认 token 推，需要仓库 secret WORKFLOW_PAT
-  #         （fine-grained PAT：Contents 读写 + Workflows 读写）。没配也能跑，只是跳过第 3 步。
-  #   4. 有改动就自动提交，并按需重新触发一次 workflow；本次不构建
+  #   3. 修好并裁剪 flutter-build.yml：只保留 windows x86_64 / linux x86_64 / linux aarch64
+  #      —— 改完先用 YAML 解析器校验，解析不过就不写入（上次写出了 `if: {{ false }}` 这种坏行）
+  #   4. 把 run-ci 这个 job 补回本文件末尾。flutter-build.yml 坏着的时候 run-ci 不能留在
+  #      文件里（GitHub 加载 run 时就要解析被调用的 workflow，坏了整个 run 都起不来），
+  #      所以这一版文件刻意只有 bootstrap，由它把 run-ci 加回去。
+  #   改 workflow 文件默认 GITHUB_TOKEN 推不上去，需要仓库 secret WORKFLOW_PAT
+  #   （fine-grained PAT：Contents 读写 + Workflows 读写）。没配则跳过 3、4，只做 Cargo 部分。
+  #   有改动就提交，并按需重新触发一次；本次不构建。
   # ================================================================
   bootstrap:
-    runs-on: ubuntu-22.04        # 和 linux 构建 job 用的 runner 标签一致；不对就改这里
+    runs-on: ubuntu-22.04
     permissions:
       contents: write
       actions: write
     env:
-      PAT: ${{ secrets.WORKFLOW_PAT }}   # 可选
+      PAT: ${{ secrets.WORKFLOW_PAT }}
     outputs:
       changed: ${{ steps.commit.outputs.changed }}
       cargo: ${{ steps.commit.outputs.cargo }}
@@ -76,16 +80,24 @@ jobs:
             cargo fetch
           fi
 
-      - name: Trim unwanted build targets
+      - name: Repair and trim flutter-build.yml (windows x86_64, linux x86_64/aarch64 only)
         if: env.PAT != ''
         run: |
           python3 - <<'PY'
-          import re
+          import re, subprocess, sys
+
+          # '$' is assembled at runtime (chr(36)): this script text must not contain an
+          # expression marker, GitHub evaluates those before the shell ever sees the script.
+          D = chr(36)
+          FALSE = D + "{{ false }}"
+          OFF = "    if: " + FALSE + "  # trimmed: not needed in this fork"
 
           p = ".github/workflows/flutter-build.yml"
           src = open(p, encoding="utf-8").read()
           lines = src.split("\n")
           log = []
+
+          JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$")
 
           def scan_jobs(lines):
               jobs, in_jobs = [], False
@@ -96,78 +108,142 @@ jobs:
                   if in_jobs and l and not l.startswith(" "):
                       in_jobs = False
                   if in_jobs:
-                      m = re.match(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$", l)
+                      m = JOB.match(l)
                       if m:
                           jobs.append((m.group(1), i))
               return jobs
 
-          def block(jobs, jid):
+          def block(jid):
+              jobs = scan_jobs(lines)
               for k, (name, start) in enumerate(jobs):
                   if name == jid:
                       end = jobs[k + 1][1] if k + 1 < len(jobs) else len(lines)
                       return start, end
               return None
 
-          # 1) 只保留需要的矩阵条目
-          KEEP = {
-              "build-rustdesk-linux": {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"},
-              "build-for-windows": {"x86_64-pc-windows-msvc"},
-          }
-          for jid, keep in KEEP.items():
-              jobs = scan_jobs(lines)
-              b = block(jobs, jid)
+          def trim_matrix(jid, keep):
+              """Drop `matrix.job` entries whose target is not wanted (single- and multi-line)."""
+              global lines
+              b = block(jid)
               if not b:
-                  log.append(f"WARN: job {jid} not found")
-                  continue
+                  log.append("WARN: job %s not found" % jid)
+                  return
               start, end = b
-              kept, dropped = [], []
-              for i in range(start, end):
-                  l = lines[i]
-                  m = re.match(r"^\s*-\s*\{.*?\btarget:\s*([\w-]+)", l)
-                  if m and m.group(1) not in keep:
-                      dropped.append(l.strip())
+              m_start = next((i for i in range(start, end) if re.match(r"^\s+matrix:\s*$", lines[i])), None)
+              if m_start is None:
+                  log.append("WARN: job %s has no literal matrix" % jid)
+                  return
+              m_end = next((i for i in range(m_start + 1, end) if re.match(r"^    [A-Za-z]", lines[i])), end)
+              out, i, dropped = [], m_start, []
+              while i < m_end:
+                  if re.match(r"^\s*-\s*\{", lines[i]):        # a `{ ... }` entry starts here
+                      j = i
+                      while j < m_end and not re.search(r"\}\s*,?\s*$", lines[j]):
+                          j += 1
+                      j = min(j + 1, m_end)
+                      entry = lines[i:j]
+                      t = re.search(r"\btarget:\s*([^,\s}]+)", "\n".join(entry))
+                      if t and t.group(1) not in keep:
+                          dropped.append(t.group(1))
+                      else:
+                          out.extend(entry)
+                      i = j
                       continue
-                  kept.append(i)
+                  out.append(lines[i])
+                  i += 1
               if dropped:
-                  lines = lines[:start] + [lines[i] for i in kept] + lines[end:]
-                  log.append(f"{jid}: dropped {dropped}")
-          jobs = scan_jobs(lines)
-          log.append("jobs found: " + ", ".join(j for j, _ in jobs))
+                  lines = lines[:m_start] + out + lines[m_end:]
+                  log.append("%s: dropped %s" % (jid, dropped))
+              else:
+                  log.append("%s: matrix ok" % jid)
 
-          # 2) 整个禁用不需要的 job
-          DISABLE = [
-              "build-rustdesk-android", "build-for-macos", "build-for-macos-sciter",
-              "build-rustdesk-ios", "build-rustdesk-web", "build-for-windows-sciter",
-          ]
-          OFF = "    if: ${{ '{{' }} false }}  # trimmed: not needed in this fork"
-          for jid in DISABLE:
-              jobs = scan_jobs(lines)
-              b = block(jobs, jid)
+          def disable(jid):
+              global lines
+              b = block(jid)
               if not b:
-                  log.append(f"WARN: job {jid} not found")
-                  continue
+                  log.append("WARN: job %s not found" % jid)
+                  return
               start, end = b
               idx = next((i for i in range(start + 1, end) if re.match(r"^    if:", lines[i])), None)
               if idx is None:
                   lines.insert(start + 1, OFF)
-                  log.append(f"{jid}: disabled")
+                  log.append("%s: disabled" % jid)
+              elif lines[idx] == OFF:
+                  log.append("%s: already off" % jid)
               else:
+                  # also repairs the broken `if: {{ false }}` lines written by the old trim
+                  log.append("%s: job-level if replaced (%s)" % (jid, lines[idx].strip()))
                   lines[idx] = OFF
-                  log.append(f"{jid}: existing if replaced")
+
+          KEEP = {
+              "build-for-windows-flutter": {"x86_64-pc-windows-msvc"},
+              "build-rustdesk-linux": {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"},
+              "build-RustDeskTempTopMostWindow": {"windows-2022"},
+          }
+          DISABLE = [
+              "build-for-windows-sciter", "build-rustdesk-ios", "build-for-macOS", "publish_unsigned",
+              "build-rustdesk-android", "build-rustdesk-android-universal",
+              "build-rustdesk-linux-riscv64", "build-rustdesk-linux-sciter",
+              "build-appimage", "build-flatpak", "build-rustdesk-web",
+          ]
+          for jid, keep in KEEP.items():
+              trim_matrix(jid, keep)
+          for jid in DISABLE:
+              disable(jid)
 
           out = "\n".join(lines)
-          if out != src:
-              open(p, "w", encoding="utf-8", newline="\n").write(out)
-              log.append("flutter-build.yml updated")
-          else:
+          if out == src:
               log.append("flutter-build.yml already trimmed")
+              print("\n".join(log))
+              sys.exit(0)
+
+          # never write a workflow file that does not parse
+          try:
+              import yaml
+          except ImportError:
+              subprocess.check_call([sys.executable, "-m", "pip", "install", "--user", "--quiet", "pyyaml"])
+              import yaml
+          doc = yaml.safe_load(out)
+          jobs = doc["jobs"]
+          for jid in DISABLE:
+              got = jobs[jid].get("if")
+              assert got == FALSE, "%s: if is %r" % (jid, got)
+          for jid, keep in KEEP.items():
+              targets = [e.get("target") for e in jobs[jid]["strategy"]["matrix"]["job"]]
+              assert set(targets) <= keep, "%s: matrix still has %s" % (jid, targets)
+              log.append("%s: matrix = %s" % (jid, targets))
+
+          open(p, "w", encoding="utf-8", newline="\n").write(out)
+          log.append("flutter-build.yml updated, parses and checks out")
           print("\n".join(log))
           PY
 
-      - name: Skip the target trim (no WORKFLOW_PAT secret)
+      - name: Put the run-ci job back into this file
+        if: env.PAT != ''
+        run: |
+          F=.github/workflows/flutter-ci.yml
+          if grep -q '^  run-ci:' "$F"; then
+            echo "run-ci already present"
+          else
+            cat >> "$F" <<'YAML'
+
+            run-ci:
+              needs: bootstrap
+              if: needs.bootstrap.outputs.changed != 'true'
+              permissions:
+                contents: write   # the build jobs publish the installers to the "nightly" pre-release
+                actions: read
+              uses: ./.github/workflows/flutter-build.yml
+              with:
+                upload-artifact: true
+          YAML
+            echo "run-ci appended"
+          fi
+
+      - name: Skip the workflow repair (no WORKFLOW_PAT secret)
         if: env.PAT == ''
         run: |
-          echo "::notice::WORKFLOW_PAT not set. Cargo.toml/Cargo.lock fixes will still be pushed, but flutter-build.yml cannot be changed by the default token. Add a fine-grained PAT (Contents: Read and write + Workflows: Read and write) as repository secret WORKFLOW_PAT to let the workflow trim the targets."
+          echo "::error::WORKFLOW_PAT is not set: flutter-build.yml cannot be repaired and run-ci is not in this file, so nothing gets built. Add a fine-grained PAT (Contents: Read and write + Workflows: Read and write) as repository secret WORKFLOW_PAT, then run this workflow again. Cargo.toml/Cargo.lock fixes are still pushed with the default token."
 
       - name: Commit and push (only if something changed)
         id: commit
@@ -178,30 +254,30 @@ jobs:
           BR="${{ github.ref_name }}"
           REPO="${{ github.repository }}"
 
-          # 有 PAT 时连同 workflow 文件一起提交；没有就只提交 Cargo 文件
-          git add -- Cargo.lock ':(glob)**/Cargo.toml'
-          [ -n "$PAT" ] && git add -- .github/workflows/flutter-build.yml
+          # with the PAT: commit the workflow files too; without it only the Cargo files
+          [ -e Cargo.lock ] && git add -- Cargo.lock
+          git add -- ':(glob)**/Cargo.toml'
+          [ -n "$PAT" ] && git add -- .github/workflows/flutter-build.yml .github/workflows/flutter-ci.yml
           if git diff --cached --quiet; then
             echo "nothing to commit"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git diff --cached --stat
-          git commit -m "ci: use the forked hbb_common everywhere, sync Cargo.lock, trim build targets"
+          git commit -m "ci: repair flutter-build.yml, build only windows x86_64 / linux x86_64 / linux aarch64, restore run-ci"
 
           if [ -n "$PAT" ]; then T="$PAT"; else T="${{ github.token }}"; fi
           if git push "https://x-access-token:${T}@github.com/${REPO}.git" "HEAD:${BR}"; then
-            echo "pushed with user token"
+            echo "pushed"
           else
-            # 推 workflow 文件被拒（PAT 缺 Workflows 权限）：退回去掉 workflow 文件再推一次
+            # PAT push rejected (token invalid, or no Workflows: write): keep the Cargo changes flowing
             [ -n "$PAT" ] || exit 1
-            echo "::warning::push rejected, retrying without the workflow file (does WORKFLOW_PAT have 'Workflows: write'?)"
+            echo "::warning::push with WORKFLOW_PAT rejected. Is the token valid, with Contents: Read and write + Workflows: Read and write? Retrying with only the Cargo files."
             git reset --soft HEAD~1
-            git restore --staged -- .github/workflows/flutter-build.yml
+            git restore --staged -- .github/workflows
             if git diff --cached --quiet; then
-              echo "only workflow changes, cannot push without Workflows permission"
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-              exit 0
+              echo "::error::only the workflow files changed and WORKFLOW_PAT cannot push them. Check the token (Contents: Read and write + Workflows: Read and write)."
+              exit 1
             fi
             git commit -m "ci: use the forked hbb_common everywhere, sync Cargo.lock"
             git push "https://x-access-token:${{ github.token }}@github.com/${REPO}.git" "HEAD:${BR}"
@@ -211,19 +287,12 @@ jobs:
           git show --stat --oneline HEAD | grep -qE 'Cargo\.(lock|toml)' && echo "cargo=true" >> "$GITHUB_OUTPUT"
 
       - name: Start a fresh run so the build sees the new commit
+        # (a PAT push that touches Cargo files already starts one by itself)
         if: steps.commit.outputs.changed == 'true' && (env.PAT == '' || steps.commit.outputs.cargo != 'true')
-        continue-on-error: true
         run: |
-          curl -sS -X POST \
+          curl -fsS -X POST \
             -H "Authorization: Bearer ${{ github.token }}" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/flutter-ci.yml/dispatches" \
             -d '{"ref":"${{ github.ref_name }}"}'
           echo "triggered a new run on ${{ github.ref_name }}"
-
-  run-ci:
-    needs: bootstrap
-    if: needs.bootstrap.outputs.changed != 'true'
-    uses: ./.github/workflows/flutter-build.yml
-    with:
-      upload-artifact: true
