@@ -296,3 +296,13 @@ jobs:
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/flutter-ci.yml/dispatches" \
             -d '{"ref":"${{ github.ref_name }}"}'
           echo "triggered a new run on ${{ github.ref_name }}"
+
+  run-ci:
+    needs: bootstrap
+    if: needs.bootstrap.outputs.changed != 'true'
+    permissions:
+      contents: write   # the build jobs publish the installers to the "nightly" pre-release
+      actions: read
+    uses: ./.github/workflows/flutter-build.yml
+    with:
+      upload-artifact: true
