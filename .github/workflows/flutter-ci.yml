@@ -25,12 +25,12 @@ jobs:
   #   2. 用构建同一版本的 Rust 把 Cargo.lock 同步成和 Cargo.toml 一致
   #   3. 修好并裁剪 flutter-build.yml：只保留 windows x86_64 / linux x86_64 / linux aarch64
   #      —— 改完先用 YAML 解析器校验，解析不过就不写入（上次写出了 `if: {{ false }}` 这种坏行）
-  #   4. 把 run-ci 这个 job 补回本文件末尾。flutter-build.yml 坏着的时候 run-ci 不能留在
-  #      文件里（GitHub 加载 run 时就要解析被调用的 workflow，坏了整个 run 都起不来），
-  #      所以这一版文件刻意只有 bootstrap，由它把 run-ci 加回去。
+  #   4. 确保 run-ci 这个 job 在本文件末尾（没有就补上）。flutter-build.yml 坏着的时候
+  #      run-ci 不能留在文件里（GitHub 加载 run 时就要解析被调用的 workflow，坏了整个 run 都起不来）。
+  #      遇到那种情况：把本文件改成只剩 bootstrap 再跑，bootstrap 会修好并把 run-ci 加回来。
   #   改 workflow 文件默认 GITHUB_TOKEN 推不上去，需要仓库 secret WORKFLOW_PAT
   #   （fine-grained PAT：Contents 读写 + Workflows 读写）。没配则跳过 3、4，只做 Cargo 部分。
-  #   有改动就提交，并按需重新触发一次；本次不构建。
+  #   有改动就提交，并按需重新触发一次；本次不构建。没有改动就直接进入 run-ci 构建。
   # ================================================================
   bootstrap:
     runs-on: ubuntu-22.04
@@ -270,13 +270,16 @@ jobs:
           if git push "https://x-access-token:${T}@github.com/${REPO}.git" "HEAD:${BR}"; then
             echo "pushed"
           else
-            # PAT push rejected (token invalid, or no Workflows: write): keep the Cargo changes flowing
-            [ -n "$PAT" ] || exit 1
-            echo "::warning::push with WORKFLOW_PAT rejected. Is the token valid, with Contents: Read and write + Workflows: Read and write? Retrying with only the Cargo files."
+            # push rejected: either the branch moved on meanwhile, or the token may not write workflows
+            if [ -z "$PAT" ]; then
+              echo "::error::push with the default token failed, see the git error above"
+              exit 1
+            fi
+            echo "::warning::push rejected: master may have moved on meanwhile (then just re-run this workflow), or WORKFLOW_PAT is not valid / lacks Workflows: write. Retrying with only the Cargo files."
             git reset --soft HEAD~1
             git restore --staged -- .github/workflows
             if git diff --cached --quiet; then
-              echo "::error::only the workflow files changed and WORKFLOW_PAT cannot push them. Check the token (Contents: Read and write + Workflows: Read and write)."
+              echo "::error::only the workflow files changed, so the fix could not be pushed. Re-run this workflow; if it fails the same way, check WORKFLOW_PAT (Contents + Workflows, read and write)."
               exit 1
             fi
             git commit -m "ci: use the forked hbb_common everywhere, sync Cargo.lock"
@@ -284,11 +287,16 @@ jobs:
           fi
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          git show --stat --oneline HEAD | grep -qE 'Cargo\.(lock|toml)' && echo "cargo=true" >> "$GITHUB_OUTPUT"
+          # `cmd | grep -q && echo` as the last line made the step exit 1 whenever there was no
+          # match (i.e. after every workflow-only fix), even though the push had succeeded.
+          if git diff-tree --no-commit-id --name-only -r HEAD | grep -qE '(^|/)Cargo\.(lock|toml)$'; then
+            echo "cargo=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Start a fresh run so the build sees the new commit
         # (a PAT push that touches Cargo files already starts one by itself)
-        if: steps.commit.outputs.changed == 'true' && (env.PAT == '' || steps.commit.outputs.cargo != 'true')
+        # !cancelled(): this must also run when the commit step failed after a successful push
+        if: "!cancelled() && steps.commit.outputs.changed == 'true' && (env.PAT == '' || steps.commit.outputs.cargo != 'true')"
         run: |
           curl -fsS -X POST \
             -H "Authorization: Bearer ${{ github.token }}" \
