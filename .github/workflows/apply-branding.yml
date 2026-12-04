@@ -1,0 +1,396 @@
+# Apply the HL branding to this fork, in one click.
+#
+# What it does (all paths are relative to the repo root):
+#   flutter/assets/icon.ico / icon.png / logo.png  - the "custom client" icons: window/taskbar,
+#                                                     tray icon and the logo on the home page
+#   flutter/assets/icon.svg, res/scalable.svg      - vector versions of the badge
+#   res/icon.ico, res/tray-icon.ico                - installer / tray fallback
+#   res/*.png                                      - Linux hicolor desktop icons
+#   flutter/lib/.../tabbar_widget.dart             - show the app name in the drawn title bar
+#   flutter/lib/.../desktop_tab_page.dart          - enable it on the main window
+#   res/*.desktop                                  - Linux application-menu name
+#
+# Then it commits (with the default GITHUB_TOKEN, no PAT needed) and dispatches Full Flutter CI.
+# Idempotent: re-running it with the same settings changes nothing and starts no build.
+# To change the look or disable the home-page banner, edit the constants at the top of the
+# "Generate HL icons" step and run again.
+
+name: Apply HL branding
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Generate HL icons and patch the window title
+        run: |
+          python3 - <<'PY'
+          #!/usr/bin/env python3
+          """HL branding for the RustDesk fork (Bates0000/rustdesk).
+          
+          Run from the repository root after checking out. It
+            * generates every icon / logo of the Windows x86_64 and Linux x86_64/aarch64 builds
+              from one geometric "HL" badge (PNG, ICO and vector SVG),
+            * makes the main window show the app name in its own title bar,
+            * renames the Linux application-menu entry.
+          
+          Pure Python standard library: no pip, no Pillow, no fonts. Idempotent: a second run
+          writes byte-identical files and finds nothing to patch.
+          """
+          import math
+          import os
+          import struct
+          import sys
+          import zlib
+          
+          # ---------------------------------------------------------------------------------------------
+          # What the badge looks like. Every length is a fraction of the canvas size (1.0 = full width).
+          # ---------------------------------------------------------------------------------------------
+          BG_TOP_LEFT = (0xFF, 0x9A, 0x3E)      # warm orange, top-left corner of the rounded square
+          BG_BOTTOM_RIGHT = (0xE8, 0x46, 0x0A)  # deep vermilion, bottom-right corner
+          FG = (0xFF, 0xFF, 0xFF)               # the letters
+          CORNER = 0.225                        # corner radius of the rounded square
+          LETTER_HEIGHT = 0.50                  # cap height of the letters
+          STROKE = 0.25                         # stroke width, fraction of the letter height
+          H_WIDTH = 0.625                       # letter widths, fraction of the letter height
+          L_WIDTH = 0.625
+          GAP = 0.25                            # between the two letters, fraction of the letter height
+          BAR_RADIUS = 0.10                     # rounded stroke ends, fraction of the stroke width
+          
+          HOME_BANNER = True                    # show the badge on the home page (max 300 x 60 logical px)
+          MENU_NAME = "RustDesk-huan.l"         # Linux application-menu entry (res/*.desktop)
+          
+          FULL_ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+          
+          PNG = {
+              "flutter/assets/icon.png": 256,      # app icon inside the app, and the tray icon (Windows/Linux)
+              "res/icon.png": 1024,                # master icon
+              "res/128x128@2x.png": 256,           # -> /usr/share/icons/hicolor/256x256/apps/rustdesk.png
+              "res/128x128.png": 128,
+              "res/64x64.png": 64,
+              "res/32x32.png": 32,
+          }
+          BANNER = "flutter/assets/logo.png"
+          ICO = {
+              "flutter/windows/runner/resources/app_icon.ico": FULL_ICO_SIZES,  # rustdesk.exe in Explorer
+              "flutter/assets/icon.ico": FULL_ICO_SIZES,     # window icon at runtime (taskbar, Alt-Tab)
+              "res/icon.ico": FULL_ICO_SIZES,                # MSI installer, Programs and Features
+              "res/tray-icon.ico": (16, 24, 32, 48),         # tray fallback compiled into the Rust library
+          }
+          SVG = ["res/scalable.svg", "flutter/assets/icon.svg"]
+          TEXT_PATCHES = [
+              ("flutter/lib/desktop/widgets/tabbar_widget.dart",
+               'const Text(\n'
+               '                              "RustDesk",\n'
+               '                              style: TextStyle(fontSize: 13),',
+               'Text(\n'
+               '                              appName,\n'
+               '                              style: const TextStyle(fontSize: 13),'),
+              ("flutter/lib/desktop/pages/desktop_tab_page.dart",
+               'body: DesktopTab(\n'
+               '              controller: tabController,\n',
+               'body: DesktopTab(\n'
+               '              controller: tabController,\n'
+               '              showTitle: true,\n'),
+              ("res/rustdesk.desktop", "Name=RustDesk\n", "Name=" + MENU_NAME + "\n"),
+              ("res/rustdesk-link.desktop", "Name=RustDesk\n", "Name=" + MENU_NAME + "\n"),
+          ]
+          
+          
+          # ---------------------------------------------------------------------------------------------
+          # Rasterising with analytic coverage (anti-aliased edges without any external library)
+          # ---------------------------------------------------------------------------------------------
+          def clamp01(v):
+              return 1.0 if v > 1 else 0.0 if v < 0 else v
+          
+          
+          def rect_cov(x, y, x0, y0, x1, y1):
+              """Coverage of an axis-aligned rectangle at pixel centre (x, y), with 1 px AA."""
+              return clamp01(0.5 + min(x - x0, x1 - x, y - y0, y1 - y))
+          
+          
+          def round_rect_cov(x, y, x0, y0, x1, y1, r):
+              """Coverage of a rounded rectangle at pixel centre (x, y), with 1 px AA."""
+              cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+              hw, hh = (x1 - x0) / 2 - r, (y1 - y0) / 2 - r
+              qx, qy = abs(x - cx) - hw, abs(y - cy) - hh
+              d = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r
+              # d < 0 inside the shape, d > 0 outside: coverage = clamp(0.5 - d)
+              return clamp01(0.5 - d)
+          
+          
+          def _bars(S):
+              h = LETTER_HEIGHT * S
+              w = STROKE * h
+              x0 = (S - (H_WIDTH + GAP + L_WIDTH) * h) / 2
+              y0 = (S - h) / 2
+              xr = x0 + H_WIDTH * h - w
+              xl = xr + w + GAP * h
+              return [
+                  (x0, y0, x0 + w, y0 + h),
+                  (xr, y0, xr + w, y0 + h),
+                  (x0 + w / 2, S / 2 - w / 2, xr + w / 2, S / 2 + w / 2),
+                  (xl, y0, xl + w, y0 + h),
+                  (xl, y0 + h - w, xl + L_WIDTH * h, y0 + h),
+              ]
+          
+          
+          def badge(size):
+              """Return (width, height, bytearray RGBA) of the badge."""
+              S = float(size)
+              bars = _bars(S)
+              r_bar = BAR_RADIUS * STROKE * LETTER_HEIGHT * S
+              r_corner = CORNER * S
+              out = bytearray(size * size * 4)
+              for y in range(size):
+                  cy = y + 0.5
+                  for x in range(size):
+                      cx = x + 0.5
+                      bg = round_rect_cov(cx, cy, 0.0, 0.0, S, S, r_corner)
+                      if bg <= 0:
+                          continue
+                      fg = 0.0
+                      for bx0, by0, bx1, by1 in bars:
+                          if bx0 - 1 <= cx <= bx1 + 1 and by0 - 1 <= cy <= by1 + 1:
+                              fg = max(fg, round_rect_cov(cx, cy, bx0, by0, bx1, by1, r_bar))
+                      t = (cx + cy) / (2 * S)
+                      cr = BG_TOP_LEFT[0] + (BG_BOTTOM_RIGHT[0] - BG_TOP_LEFT[0]) * t
+                      cg = BG_TOP_LEFT[1] + (BG_BOTTOM_RIGHT[1] - BG_TOP_LEFT[1]) * t
+                      cb = BG_TOP_LEFT[2] + (BG_BOTTOM_RIGHT[2] - BG_TOP_LEFT[2]) * t
+                      if fg > 0:
+                          cr += (FG[0] - cr) * fg
+                          cg += (FG[1] - cg) * fg
+                          cb += (FG[2] - cb) * fg
+                      i = (y * size + x) * 4
+                      out[i] = int(cr + 0.5)
+                      out[i + 1] = int(cg + 0.5)
+                      out[i + 2] = int(cb + 0.5)
+                      out[i + 3] = int(bg * 255 + 0.5)
+              return size, size, out
+          
+          
+          def banner():
+              """600 x 120 transparent canvas with the 120 px badge centred (2x for HiDPI)."""
+              W, H, B = 600, 120, 120
+              _, _, src = badge(B)
+              out = bytearray(W * H * 4)
+              ox, oy = (W - B) // 2, (H - B) // 2
+              for y in range(B):
+                  s = y * B * 4
+                  d = ((y + oy) * W + ox) * 4
+                  out[d:d + B * 4] = src[s:s + B * 4]
+              return W, H, out
+          
+          
+          def svg():
+              """The same badge as a vector drawing (numbers are for a 1024 x 1024 canvas)."""
+              S = 1024.0
+              body = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">',
+                      '  <defs>',
+                      '    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">',
+                      '      <stop offset="0" stop-color="#%02X%02X%02X"/>' % BG_TOP_LEFT,
+                      '      <stop offset="1" stop-color="#%02X%02X%02X"/>' % BG_BOTTOM_RIGHT,
+                      '    </linearGradient>',
+                      '  </defs>',
+                      '  <rect width="1024" height="1024" rx="%.2f" fill="url(#bg)"/>' % (CORNER * S),
+                      '  <g fill="#%02X%02X%02X">' % FG]
+              r = BAR_RADIUS * STROKE * LETTER_HEIGHT * S
+              for x0, y0, x1, y1 in _bars(S):
+                  body.append('    <rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" rx="%.2f"/>'
+                              % (x0, y0, x1 - x0, y1 - y0, r))
+              body += ['  </g>', '</svg>', '']
+              return "\n".join(body)
+          
+          
+          # ---------------------------------------------------------------------------------------------
+          # PNG / ICO encoders (standard library only)
+          # ---------------------------------------------------------------------------------------------
+          def png_bytes(img):
+              w, h, rgba = img
+              raw = bytearray()
+              for y in range(h):
+                  raw.append(0)  # filter type 0
+                  raw += rgba[y * w * 4:(y + 1) * w * 4]
+          
+              def chunk(tag, data):
+                  return (struct.pack(">I", len(data)) + tag + data
+                          + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+          
+              return (b"\x89PNG\r\n\x1a\n"
+                      + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+                      + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+                      + chunk(b"IEND", b""))
+          
+          
+          def _dib(img):
+              """32-bit BITMAPINFOHEADER DIB with an AND mask, bottom-up, as an .ico frame."""
+              w, h, rgba = img
+              xor = bytearray()
+              for y in range(h - 1, -1, -1):
+                  row = rgba[y * w * 4:(y + 1) * w * 4]
+                  for i in range(0, len(row), 4):
+                      xor += bytes((row[i + 2], row[i + 1], row[i], row[i + 3]))  # BGRA
+              stride = (w + 31) // 32 * 4
+              mask = bytearray(stride * h)
+              for y in range(h):
+                  base = (h - 1 - y) * stride
+                  row = y * w
+                  for x in range(w):
+                      if rgba[(row + x) * 4 + 3] == 0:
+                          mask[base + (x >> 3)] |= 0x80 >> (x & 7)
+              header = struct.pack("<IiiHHIIiiII", 40, w, h * 2, 1, 32, 0, len(xor) + len(mask), 0, 0, 0, 0)
+              return bytes(header) + bytes(xor) + bytes(mask)
+          
+          
+          def ico_bytes(images):
+              """Assemble RGBA images (any sizes up to 256) into an .ico file."""
+              images = sorted(images, key=lambda im: im[0])
+              head = struct.pack("<HHH", 0, 1, len(images))
+              offset = 6 + 16 * len(images)
+              entries, blobs = b"", []
+              for im in images:
+                  w, h, _ = im
+                  data = png_bytes(im) if w == 256 else _dib(im)
+                  entries += struct.pack("<BBBBHHII", 0 if w == 256 else w, 0 if h == 256 else h, 0, 0, 1, 32,
+                                         len(data), offset)
+                  blobs.append(data)
+                  offset += len(data)
+              return head + entries + b"".join(blobs)
+          
+          
+          def verify_ico(data, sizes):
+              """Parse the file back: correct frame count, dimensions and frame encodings."""
+              if data[:4] != b"\x00\x00\x01\x00":
+                  raise RuntimeError("bad ICO magic")
+              n = struct.unpack_from("<H", data, 4)[0]
+              if n != len(sizes):
+                  raise RuntimeError("ico has %d frames, expected %d" % (n, len(sizes)))
+              got = []
+              for i in range(n):
+                  w, h, _, _, _, bits, size, off = struct.unpack_from("<BBBBHHII", data, 6 + i * 16)
+                  w, h = w or 256, h or 256
+                  got.append((w, h))
+                  blob = data[off:off + size]
+                  if len(blob) != size or bits != 32:
+                      raise RuntimeError("ico frame %dx%d: truncated or bad bit depth" % (w, h))
+                  if w == 256 and h == 256:
+                      if blob[:8] != b"\x89PNG\r\n\x1a\n":
+                          raise RuntimeError("256 px ico frame is not PNG")
+                  else:
+                      bw, bh = struct.unpack_from("<ii", blob, 4)
+                      if bw != w or bh != 2 * h:
+                          raise RuntimeError("ico frame %dx%d has a bad DIB header (%d, %d)" % (w, h, bw, bh))
+              if sorted(got) != sorted((s, s) for s in sizes):
+                  raise RuntimeError("ico frames %s, expected %s" % (got, sorted(sizes)))
+          
+          
+          # ---------------------------------------------------------------------------------------------
+          # Applying
+          # ---------------------------------------------------------------------------------------------
+          def _write(path, data):
+              os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+              with open(path, "wb") as f:
+                  f.write(data)
+          
+          
+          def apply(root="."):
+              os.chdir(root)
+              print("python %s (standard library only)" % sys.version.split()[0])
+              done = []
+              for path, size in PNG.items():
+                  _write(path, png_bytes(badge(size)))
+                  done.append("%s (%dx%d png)" % (path, size, size))
+              for path, sizes in ICO.items():
+                  data = ico_bytes([badge(s) for s in sizes])
+                  verify_ico(data, sizes)
+                  _write(path, data)
+                  done.append("%s (ico %s)" % (path, " ".join(str(s) for s in sizes)))
+              for path in SVG:
+                  _write(path, svg().encode("utf-8"))
+                  done.append("%s (svg)" % path)
+              if HOME_BANNER:
+                  _write(BANNER, png_bytes(banner()))
+                  done.append("%s (600x120 png)" % BANNER)
+              elif os.path.exists(BANNER):
+                  os.remove(BANNER)
+                  done.append("%s removed" % BANNER)
+              for path, old, new in TEXT_PATCHES:
+                  with open(path, "rb") as f:
+                      data = f.read()
+                  if new.encode("utf-8") in data:
+                      done.append("%s already patched" % path)
+                      continue
+                  n = data.count(old.encode("utf-8"))
+                  if n != 1:
+                      raise SystemExit("%s: expected the snippet once, found it %d times; the file changed upstream" % (path, n))
+                  _write(path, data.replace(old.encode("utf-8"), new.encode("utf-8")))
+                  done.append("%s patched" % path)
+              print("\n".join(done))
+              return 0
+          
+          
+          if __name__ == "__main__":
+              sys.exit(apply(*sys.argv[1:]))
+          PY
+
+      - name: Commit and push
+        id: commit
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- \
+            flutter/assets/icon.ico \
+            flutter/assets/icon.png \
+            flutter/assets/icon.svg \
+            flutter/assets/logo.png \
+            flutter/lib/desktop/pages/desktop_tab_page.dart \
+            flutter/lib/desktop/widgets/tabbar_widget.dart \
+            flutter/windows/runner/resources/app_icon.ico \
+            res/128x128.png \
+            res/128x128@2x.png \
+            res/32x32.png \
+            res/64x64.png \
+            res/icon.ico \
+            res/icon.png \
+            res/rustdesk-link.desktop \
+            res/rustdesk.desktop \
+            res/scalable.svg \
+            res/tray-icon.ico
+          if git diff --cached --quiet; then
+            echo "nothing to commit (branding already applied)"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --cached --stat
+          git commit -m "feat: HL branding - icons, home page logo and window title"
+          git push "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "HEAD:${{ github.ref_name }}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Start Full Flutter CI so the installers are rebuilt
+        if: steps.commit.outputs.changed == 'true'
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer ${{ github.token }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/flutter-ci.yml/dispatches" \
+            -d '{"ref":"${{ github.ref_name }}"}'
+          echo "dispatched Full Flutter CI on ${{ github.ref_name }}"
+
+      - name: Diagnostics (only on failure)
+        if: failure()
+        run: |
+          echo "python3: $(command -v python3 || true)"; python3 --version || true
+          python3 -m pip show pillow || true
+          echo "git status:"; git status --short || true
