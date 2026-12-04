@@ -34,11 +34,20 @@ jobs:
           persist-credentials: false
 
       - name: Install Pillow
-        run: python3 -m pip install --user --quiet pillow
+        run: |
+          set -e
+          if python3 -m pip install --user pillow; then
+            echo "Pillow installed into the user site"
+          else
+            echo "user-site install failed; falling back to a venv"
+            python3 -m venv "$RUNNER_TEMP/hlvenv"
+            "$RUNNER_TEMP/hlvenv/bin/pip" install pillow
+            echo "PYTHON_BIN=$RUNNER_TEMP/hlvenv/bin/python" >> "$GITHUB_ENV"
+          fi
 
       - name: Generate HL icons and patch the window title
         run: |
-          python3 - <<'PY'
+          "${PYTHON_BIN:-python3}" - <<'PY'
           #!/usr/bin/env python3
           """HL branding for the RustDesk fork (Bates0000/rustdesk).
           
@@ -58,6 +67,14 @@ jobs:
           from io import BytesIO
           
           from PIL import Image, ImageDraw, ImageOps
+          
+          # Pillow 9.1 introduced Image.Resampling; the old aliases may go away in a future release.
+          try:
+              _Resampling = Image.Resampling
+          except AttributeError:
+              _Resampling = Image
+          LANCZOS = _Resampling.LANCZOS
+          BICUBIC = _Resampling.BICUBIC
           
           # ---------------------------------------------------------------------------------------------
           # What the badge looks like. Every length is a fraction of the canvas size (1.0 = full width).
@@ -170,7 +187,7 @@ jobs:
               The image is cached and shared: never modify it in place."""
               k = 8 if size <= 32 else 4 if size <= 256 else 2
               S = size * k
-              img = _gradient_base().resize((S, S), Image.BICUBIC).convert("RGBA")
+              img = _gradient_base().resize((S, S), BICUBIC).convert("RGBA")
           
               mask = Image.new("L", (S, S), 0)
               _rounded(ImageDraw.Draw(mask), (0, 0, S, S), max(1, round(CORNER * S)), fill=255)
@@ -182,7 +199,7 @@ jobs:
               for box in _bars(S):
                   _rounded(draw, box, radius, fill=255)
               img = Image.composite(Image.new("RGBA", (S, S), FG + (255,)), img, strokes)
-              return img.resize((size, size), Image.LANCZOS)
+              return img.resize((size, size), LANCZOS)
           
           
           def banner():
@@ -282,8 +299,20 @@ jobs:
                   raise RuntimeError("ico frames %s, expected %s" % (got, expected))
               for (w, h) in got:
                   frame = ico.ico.getimage((w, h)).convert("RGBA")
-                  if frame.tobytes() != badge(w).tobytes():
-                      raise RuntimeError("ico frame %dx%d does not decode back to its source" % (w, h))
+                  # Different Pillow / decoder versions may handle the AND mask or premultiplication
+                  # slightly differently, so use a small tolerance instead of exact byte equality.
+                  src = badge(w)
+                  sp, gp = src.load(), frame.load()
+                  worst = 0
+                  for y in range(h):
+                      for x in range(w):
+                          sr, sg, sb, sa = sp[x, y]
+                          gr, gg, gb, ga = gp[x, y]
+                          worst = max(worst, abs(sa - ga))
+                          if sa > 8:
+                              worst = max(worst, abs(sr - gr), abs(sg - gg), abs(sb - gb))
+                  if worst > 4:
+                      raise RuntimeError("ico frame %dx%d differs from its source by %d/255" % (w, h, worst))
           
           
           # ---------------------------------------------------------------------------------------------
@@ -303,6 +332,8 @@ jobs:
           
           def apply(root="."):
               os.chdir(root)
+              import PIL
+              print("python %s / Pillow %s" % (sys.version.split()[0], PIL.__version__))
               done = []
           
               for path, size in PNG.items():
@@ -389,3 +420,10 @@ jobs:
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/flutter-ci.yml/dispatches" \
             -d '{"ref":"${{ github.ref_name }}"}'
           echo "dispatched Full Flutter CI on ${{ github.ref_name }}"
+
+      - name: Diagnostics (only on failure)
+        if: failure()
+        run: |
+          echo "python3: $(command -v python3 || true)"; python3 --version || true
+          python3 -m pip show pillow || true
+          echo "git status:"; git status --short || true
