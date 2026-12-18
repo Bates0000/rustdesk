@@ -1505,7 +1505,9 @@ async fn tcp_proxy_request(
         let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
         secure_tcp_silent(&mut conn, &key).await?;
-
+        if !conn.is_secured() {   // Stream::is_secured() 在 hbb_common/src/stream.rs:145
+            hbb_common::bail!("TCP proxy requires encrypted connection");
+        }
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
         req.path = path;
